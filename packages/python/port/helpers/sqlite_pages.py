@@ -10,8 +10,14 @@ Supported: rollback- or WAL-mode main database files, interior/leaf table
 b-tree pages, overflow chains, UTF-8/UTF-16 text, ``INTEGER PRIMARY KEY``
 rowid aliases, rows shorter than the schema (``ALTER TABLE ADD COLUMN``;
 missing values read as ``None``, not the column default).
-Not supported: ``WITHOUT ROWID`` tables, and pages still in a ``-wal`` file
-(only the main file is read).
+Not supported: ``WITHOUT ROWID`` tables, pages still in a ``-wal`` file
+(only the main file is read), SQL comments inside ``CREATE TABLE``, and a
+table-level ``PRIMARY KEY(col)`` rowid alias (the column reads as the
+stored NULL, not the rowid).
+
+Error contract: ``read_table`` raises only ``SqliteFormatError`` (malformed
+or unsupported file) or ``KeyError`` (no such table); low-level decode errors
+from corrupt pages are translated into ``SqliteFormatError``.
 
 Format reference: https://www.sqlite.org/fileformat2.html
 """
@@ -47,6 +53,17 @@ def _varint(buf: bytes, i: int) -> tuple[int, int]:
     if i + 8 >= len(buf):
         raise SqliteFormatError("truncated varint")
     return (v << 8) | buf[i + 8], i + 9
+
+
+def _serial_size(t: int) -> int:
+    """Byte length of a record value with serial type `t` (reserved 10/11 -> 0)."""
+    if t <= 6:
+        return (0, 1, 2, 3, 4, 6, 8)[t]
+    if t == 7:
+        return 8
+    if t >= 12:
+        return (t - 12) // 2
+    return 0
 
 
 def _split_top_level(body: str) -> list[str]:
@@ -130,6 +147,22 @@ class SqliteFile:
         if encoding is None:
             raise SqliteFormatError(f"unknown text encoding {enc}")
         self.encoding: str = encoding
+        self._max_bytes = self._file_size_bound(reader, header)
+
+    def _file_size_bound(self, reader: SeekableBinaryReader, header: bytes) -> int | None:
+        """Upper bound on any payload: the file size, if known.
+
+        Uses the reader's int ``.size``; else the header's in-header page
+        count, which is only valid while bytes 92-95 equal the change counter
+        (bytes 24-27); else None (overflow cycles are still caught).
+        """
+        size = getattr(reader, "size", None)
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            return size
+        (pages,) = struct.unpack_from(">I", header, 28)
+        if pages and header[24:28] == header[92:96]:
+            return pages * self.page_size
+        return None
 
     def _read_at(self, offset: int, n: int) -> bytes:
         self._reader.seek(offset)
@@ -182,13 +215,15 @@ class SqliteFile:
         min_local = ((u - 12) * 32 // 255) - 23
         k = min_local + ((size - min_local) % (u - 4))
         local = k if k <= max_local else min_local
+        if self._max_bytes is not None and size > self._max_bytes:
+            raise SqliteFormatError("cell payload larger than the file")
         payload = bytearray(page[i:i + local])
         (next_page,) = struct.unpack_from(">I", page, i + local)
-        hops = 0
+        seen: set[int] = set()
         while len(payload) < size:
-            hops += 1
-            if next_page == 0 or hops > size // (u - 4) + 2:
+            if next_page == 0 or next_page in seen:
                 raise SqliteFormatError("broken overflow chain")
+            seen.add(next_page)
             overflow = self._page(next_page)
             (next_page,) = struct.unpack_from(">I", overflow, 0)
             payload += overflow[4:4 + min(u - 4, size - len(payload))]
@@ -196,16 +231,20 @@ class SqliteFile:
 
     def _record(self, payload: bytes) -> list[object]:
         header_len, i = _varint(payload, 0)
+        if header_len > len(payload):
+            raise SqliteFormatError("record header longer than payload")
         types = []
         while i < header_len:
             t, i = _varint(payload, i)
             types.append(t)
         pos, values = header_len, []
         for t in types:
+            n = _serial_size(t)
+            if pos + n > len(payload):
+                raise SqliteFormatError("truncated record value")
             if t == 0:
                 values.append(None)
             elif 1 <= t <= 6:
-                n = (1, 2, 3, 4, 6, 8)[t - 1]
                 values.append(int.from_bytes(payload[pos:pos + n], "big", signed=True))
                 pos += n
             elif t == 7:
@@ -214,7 +253,6 @@ class SqliteFile:
             elif t in (8, 9):
                 values.append(t - 8)
             elif t >= 12:
-                n = (t - 12) // 2
                 raw = payload[pos:pos + n]
                 pos += n
                 values.append(raw.decode(self.encoding, "replace") if t % 2 else bytes(raw))
@@ -226,8 +264,14 @@ class SqliteFile:
         """All rows of table `name` (case-insensitive) as dicts, in rowid order.
 
         Raises KeyError if the table does not exist, SqliteFormatError on a
-        malformed file or an unsupported table.
+        malformed file or an unsupported table — nothing else.
         """
+        try:
+            return self._read_table(name)
+        except (struct.error, IndexError, UnicodeError, OverflowError) as e:
+            raise SqliteFormatError(f"malformed page ({type(e).__name__})") from None
+
+    def _read_table(self, name: str) -> list[dict[str, object]]:
         for _rowid, payload in self._cells(1):
             entry = (self._record(payload) + [None] * 5)[:5]
             kind, entry_name, _tbl, root, sql = entry
