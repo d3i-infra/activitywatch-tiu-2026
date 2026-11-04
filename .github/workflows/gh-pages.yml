@@ -57,7 +57,7 @@ jobs:
         run: pnpm run build
         env:
           NODE_ENV: development
-          VITE_PLATFORM: activitywatch
+          VITE_PLATFORM: infocus
 
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v4
