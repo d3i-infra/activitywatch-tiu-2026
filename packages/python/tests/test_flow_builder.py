@@ -634,3 +634,55 @@ class TestEncryptedDonation:
         with patch("port.helpers.flow_builder.encrypt_payload", side_effect=ValueError("crypto failure")):
             with pytest.raises(ValueError, match="crypto failure"):
                 advance_past_logs(gen, consent_payload)
+
+
+class TestBuildUploadHook:
+    """PayloadFiles flows build their upload object through an overridable
+    hook; the default stays ArchiveSet(parts) (ADR-0040)."""
+
+    def test_default_build_upload_returns_archive_set(self):
+        flow = MultiStubFlow()
+        upload = flow.build_upload(make_payload_files(n=2).value)
+        assert isinstance(upload, ArchiveSet)
+        assert upload.members == ["Takeout/f0.json", "Takeout/f1.json"]
+
+    def test_override_result_reaches_validate_and_extract(self):
+        sentinel = object()
+
+        class HookFlow(MultiStubFlow):
+            def build_upload(self, parts):
+                return sentinel
+
+        flow = HookFlow()
+        seen = []
+        original_validate = flow.validate_file
+        original_extract = flow.extract_data
+
+        def spy_validate(upload):
+            seen.append(("validate", upload))
+            return original_validate(upload)
+
+        def spy_extract(upload, validation):
+            seen.append(("extract", upload))
+            return original_extract(upload, validation)
+
+        flow.validate_file = spy_validate
+        flow.extract_data = spy_extract
+
+        gen = flow.start_flow()
+        start_and_skip_logs(gen)
+        cmd = advance_past_logs(gen, make_payload_files(n=1))
+        assert isinstance(cmd, CommandUIRender)
+        assert seen == [("validate", sentinel), ("extract", sentinel)]
+
+    def test_bad_zip_from_override_routes_to_retry(self):
+        class BadFlow(MultiStubFlow):
+            def build_upload(self, parts):
+                raise zipfile.BadZipFile("corrupt part")
+
+        flow = BadFlow()
+        gen = flow.start_flow()
+        start_and_skip_logs(gen)
+        cmd = advance_past_logs(gen, make_payload_files(n=1))
+        assert isinstance(cmd, CommandUIRender)
+        assert cmd.page.header.title.translations["en"] == "Try again"

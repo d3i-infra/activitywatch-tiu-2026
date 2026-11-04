@@ -180,13 +180,14 @@ class FlowBuilder:
                 raise TaskIncompleteError("upload_rejected")
 
             if is_multi:
-                # Build the union archive-set from the uploaded parts. A
+                # Build the upload object from the uploaded parts via the
+                # build_upload() hook (default: union ArchiveSet). A
                 # corrupt/unreadable part surfaces here as zipfile.BadZipFile
                 # (ADR-0040) — route it through the existing retry-prompt
                 # path rather than a traceback, same as an invalid single
                 # file failing DDP validation below.
                 try:
-                    archive = ArchiveSet(parts)
+                    archive = self.build_upload(parts)
                 except zipfile.BadZipFile:
                     logger.info("Corrupt part in %s upload; prompting retry", self.platform_name)
                     if (yield from self._prompt_retry()):
@@ -313,6 +314,19 @@ class FlowBuilder:
         return ph.generate_file_prompt(
             "application/zip", multiple=self.expected_file_payload == "PayloadFiles"
         )
+
+    def build_upload(self, parts: list):
+        """Build the object a PayloadFiles flow hands to validate_file/extract_data.
+
+        `parts` is the list of `AsyncFileAdapter`s, one per uploaded file.
+        The default unions them into one `ArchiveSet` (ADR-0040). A platform
+        whose upload set is not all-zip (e.g. zips plus a SQLite file)
+        overrides this to return its own upload object. Overrides must keep
+        each part as its own on-demand reader and never read a part whole
+        (ADR-0026). A `zipfile.BadZipFile` raised here is routed to the
+        retry prompt, exactly like a corrupt part in the default.
+        """
+        return ArchiveSet(parts)
 
     @abstractmethod
     def validate_file(self, file: SeekableBinaryReader) -> validate.ValidateInput:
