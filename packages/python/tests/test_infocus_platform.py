@@ -138,3 +138,76 @@ def test_decode_events_empty_archive_gives_empty_frame_with_columns():
     df = decode_events(ArchiveSet([]), {}, Counter())
     assert df.empty
     assert list(df.columns) == FIELDS
+
+
+def test_standard_platform_interface():
+    from port.platforms import infocus
+
+    assert callable(infocus.extraction)
+    assert callable(infocus.process)
+    assert "infocus_events_to_df" in infocus.EXTRACTOR_REGISTRY
+
+
+def test_flow_build_upload_uses_split_upload():
+    from port.platforms.infocus import InFocusFlow, InFocusUpload
+
+    upload = InFocusFlow("s").build_upload([_db(), _infocus_zip()])
+    assert isinstance(upload, InFocusUpload) and len(upload.sync_dbs) == 1
+
+
+def test_flow_declares_multi_file_and_accepts_zip_and_db():
+    from port.platforms.infocus import InFocusFlow
+
+    flow = InFocusFlow("session-1")
+    assert flow.expected_file_payload == "PayloadFiles"
+    assert flow.platform_name == "InFocus"  # donation key segment "infocus" (ADR-0020)
+    prompt = flow.generate_file_prompt()
+    assert ".zip" in prompt.extensions and ".db" in prompt.extensions
+
+
+def _validate(parts):
+    from port.platforms.infocus import InFocusFlow
+
+    flow = InFocusFlow("s")
+    upload = flow.build_upload(parts)
+    return flow, upload, flow.validate_file(upload)
+
+
+def test_valid_upload_is_status_zero_and_extracts_one_table():
+    flow, upload, validation = _validate([_infocus_zip(), _db()])
+    assert validation.get_status_code_id() == 0
+    result = flow.extract_data(upload, validation)
+    assert [t.id for t in result.tables] == ["infocus_events"]
+    df = result.tables[0].data_frame
+    assert len(df) == 3
+    from port.platforms.infocus import FIELDS
+    assert list(df.columns) == FIELDS
+
+
+@pytest.mark.parametrize("make_parts", [
+    lambda: [_infocus_zip()],                                   # no sync.db
+    lambda: [_infocus_zip(), _db(), _db(name="other.db")],     # two sync.db
+    lambda: [_infocus_zip(), part("sync.db", b"not sqlite" * 20)],  # unreadable db
+    lambda: [_infocus_zip(), _db(rows=[])],                    # no DevicePeer rows
+    lambda: [zip_part("empty.zip", [("readme.txt", b"hi")]), _db()],  # no events
+], ids=["no-db", "two-dbs", "bad-db", "no-devices", "no-events"])
+def test_invalid_uploads_are_status_one(make_parts):
+    _flow, _upload, validation = _validate(make_parts())
+    assert validation.get_status_code_id() == 1
+
+
+def test_db_without_device_peer_table_is_invalid():
+    import sqlite3
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE other (x)")
+    con.commit()
+    _flow, _upload, validation = _validate([_infocus_zip(), part("sync.db", con.serialize())])
+    assert validation.get_status_code_id() == 1
+
+
+def test_extract_reuses_validation_decode(monkeypatch):
+    import port.platforms.infocus as infocus
+
+    flow, upload, validation = _validate([_infocus_zip(), _db()])
+    monkeypatch.setattr(infocus, "decode_events", lambda *a, **k: pytest.fail("decoded twice"))
+    assert flow.extract_data(upload, validation).tables

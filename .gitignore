@@ -92,10 +92,11 @@ pytests/scenarios/*PRIVATE.json
 
 .~lock.*#
 
-# Config files (keep example and activitywatch configs)
+# Config files (keep example, activitywatch and infocus configs)
 *_config.json
 !*example_config.json
 !*activitywatch_config.json
+!*infocus_config.json
 
 # Claude Code: track shared settings.json only — local overrides and agent
 # worktrees stay personal

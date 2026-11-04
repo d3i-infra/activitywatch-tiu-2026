@@ -183,3 +183,146 @@ def decode_events(archive: ArchiveSet, devices: dict[str, dict[str, str]], error
     if df.empty:
         return df
     return df.sort_values(SORT_KEYS, kind="stable").reset_index(drop=True)
+
+
+# --- extractor -----------------------------------------------------------------
+
+def infocus_events_to_df(events: pd.DataFrame, errors: Counter) -> pd.DataFrame:
+    """Return the decoded App.InFocus events (already built during validation).
+
+    The ``reader`` slot of ``run_extraction`` carries the decoded DataFrame
+    (as ActivityWatch passes its bucket list), so the upload is decoded once.
+
+    Table documentation::
+
+        {
+          "summary": "Each row is one app focus event: an app gaining (1) or losing (0) focus on one of the participant's Apple devices.",
+          "source_file": "App.InFocus SEGB files (local/<n>, remote/<UUID>/<n>) in the uploaded zips; device details from DevicePeer in sync.db",
+          "columns": {
+            "timestamp": "UTC event time from the SEGB record.",
+            "payload_time": "UTC event time from the event payload (usually equal to timestamp).",
+            "open_close": "1 = app gained focus, 0 = app lost focus.",
+            "app_bundle": "App bundle identifier, e.g. com.apple.Safari.",
+            "app_version": "App short version string (may be empty).",
+            "build": "App build version string (may be empty).",
+            "ui_context": "iOS scene/UI context, when present.",
+            "device": "'local' for the device the data came from, otherwise the remote device UUID.",
+            "device_identifier": "Device UUID from sync.db.",
+            "device_os_build": "OS build of the device (DevicePeer.model), e.g. 25B78.",
+            "device_platform": "Device platform code from sync.db (seen: 1 iPad, 2 iPhone, 3/4 Mac).",
+            "last_sync_date": "Last sync time of the device, Unix seconds.",
+            "source_file": "Path of the SEGB file inside the uploaded zip."
+          }
+        }
+
+    Table config::
+
+        {
+          "id": "infocus_events",
+          "title": {
+            "en": "App focus events",
+            "nl": "App-focusgebeurtenissen"
+          },
+          "description": {
+            "en": "This table lists every moment an app came into or went out of focus on your Apple devices, with the device it happened on.",
+            "nl": "Deze tabel toont elk moment waarop een app op de voorgrond kwam of naar de achtergrond ging op je Apple-apparaten, met het apparaat waarop dat gebeurde."
+          },
+          "headers": {
+            "timestamp":         {"en": "Time",                "nl": "Tijdstip"},
+            "payload_time":      {"en": "Event time",          "nl": "Gebeurtenistijd"},
+            "open_close":        {"en": "Opened (1) / closed (0)", "nl": "Geopend (1) / gesloten (0)"},
+            "app_bundle":        {"en": "App",                 "nl": "App"},
+            "app_version":       {"en": "App version",         "nl": "Appversie"},
+            "build":             {"en": "App build",           "nl": "App-build"},
+            "ui_context":        {"en": "UI context",          "nl": "UI-context"},
+            "device":            {"en": "Device",              "nl": "Apparaat"},
+            "device_identifier": {"en": "Device ID",           "nl": "Apparaat-ID"},
+            "device_os_build":   {"en": "OS build",            "nl": "OS-build"},
+            "device_platform":   {"en": "Device type",         "nl": "Apparaattype"},
+            "last_sync_date":    {"en": "Last sync",           "nl": "Laatste synchronisatie"},
+            "source_file":       {"en": "Source file",         "nl": "Bronbestand"}
+          },
+          "visualizations": [
+            {
+              "title": {"en": "Apps used", "nl": "Gebruikte apps"},
+              "type": "wordcloud",
+              "textColumn": "app_bundle"
+            }
+          ]
+        }
+    """
+    return events
+
+
+EXTRACTOR_REGISTRY: dict[str, Callable[..., pd.DataFrame]] = {
+    "infocus_events_to_df": infocus_events_to_df,
+}
+
+STATUS_CODES = [
+    StatusCode(id=0, description="InFocus events decoded"),
+    StatusCode(id=1, description="No InFocus events or device information"),
+]
+
+
+def decode_upload(upload: InFocusUpload, errors: Counter) -> tuple[pd.DataFrame, str | None]:
+    """Decode the upload; returns (events, None) or (empty frame, PII-free reason)."""
+    empty = pd.DataFrame(columns=FIELDS)
+    if len(upload.sync_dbs) != 1:
+        return empty, f"expected exactly one .db, got {len(upload.sync_dbs)}"
+    try:
+        devices = load_devices(upload.sync_dbs[0])
+    except (SqliteFormatError, KeyError, struct.error) as e:
+        return empty, f"sync.db unreadable ({type(e).__name__})"
+    if not devices:
+        return empty, "sync.db has no DevicePeer rows"
+    events = decode_events(upload.archive, devices, errors)
+    if events.empty:
+        return events, "no App.InFocus events decoded"
+    return events, None
+
+
+def extraction(upload: InFocusUpload, validation: ValidateInput,
+               events: pd.DataFrame | None = None) -> ExtractionResult:
+    """Build the donation tables. `events` is the frame decoded during validation;
+    when omitted (direct callers, tests) the upload is decoded here."""
+    config = load_port_config(EXTRACTOR_REGISTRY, "infocus")
+    errors: Counter = Counter()
+    if events is None:
+        events, _reason = decode_upload(upload, errors)
+    return run_extraction(events, errors, config)
+
+
+class InFocusFlow(FlowBuilder):
+    """Multi-file flow: App.InFocus zips + one sync.db (see module docstring)."""
+
+    expected_file_payload = "PayloadFiles"
+
+    def __init__(self, session_id: str):
+        super().__init__(session_id, "InFocus")
+        self._events: pd.DataFrame | None = None
+
+    def generate_file_prompt(self):
+        return ph.generate_file_prompt(".zip,.db,application/zip", multiple=True)
+
+    def build_upload(self, parts: list) -> InFocusUpload:
+        return split_upload(parts)
+
+    def validate_file(self, upload: InFocusUpload) -> ValidateInput:
+        validation = ValidateInput(STATUS_CODES, [])
+        events, reason = decode_upload(upload, Counter())
+        if reason is None:
+            self._events = events
+            validation.set_current_status_code_by_id(0)
+        else:
+            self._events = None
+            logger.info("InFocus upload invalid: %s", reason)
+            validation.set_current_status_code_by_id(1)
+        return validation
+
+    def extract_data(self, upload: InFocusUpload, validation: ValidateInput) -> ExtractionResult:
+        return extraction(upload, validation, self._events)
+
+
+def process(session_id: str):
+    flow = InFocusFlow(session_id)
+    return flow.start_flow()
