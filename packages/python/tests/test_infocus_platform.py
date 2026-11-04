@@ -1,4 +1,5 @@
 """Unit tests for the InFocus platform (synthetic data only, ADR-0014)."""
+import io
 from collections import Counter
 
 import pandas as pd
@@ -211,3 +212,189 @@ def test_extract_reuses_validation_decode(monkeypatch):
     flow, upload, validation = _validate([_infocus_zip(), _db()])
     monkeypatch.setattr(infocus, "decode_events", lambda *a, **k: pytest.fail("decoded twice"))
     assert flow.extract_data(upload, validation).tables
+
+
+# --- malformed participant input never raises out of validate_file / extract_data ---
+
+import math  # noqa: E402
+import struct  # noqa: E402
+import zipfile  # noqa: E402
+import zlib  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+from infocus_fixtures import pb_bytes, pb_double, pb_varint  # noqa: E402
+from port.helpers.archive_set import MemberTooLargeError  # noqa: E402
+
+
+def _decode_one_file(records):
+    from port.platforms.infocus import decode_events
+
+    errors: Counter = Counter()
+    archive = ArchiveSet([zip_part("a.zip", [("App.InFocus/local/1", build_segb2(records))])])
+    return decode_events(archive, {}, errors), errors
+
+
+@pytest.mark.parametrize("bad_ts", [math.inf, -math.inf, 1e300, math.nan], ids=["inf", "-inf", "huge", "nan"])
+def test_bad_record_timestamp_is_skipped_and_counted(bad_ts):
+    df, errors = _decode_one_file([
+        (STATE_WRITTEN, 10.0, infocus_payload("com.before", 1, 10.0)),
+        (STATE_WRITTEN, bad_ts, infocus_payload("com.bad", 1, 20.0)),
+        (STATE_WRITTEN, 30.0, infocus_payload("com.after", 1, 30.0)),
+    ])
+    assert list(df["app_bundle"]) == ["com.before", "com.after"]
+    assert errors == Counter({"SegbBadTimestamp": 1})
+
+
+@pytest.mark.parametrize("bad_ts", [math.inf, 1e300, math.nan], ids=["inf", "huge", "nan"])
+def test_bad_payload_timestamp_is_skipped_and_counted(bad_ts):
+    df, errors = _decode_one_file([
+        (STATE_WRITTEN, 10.0, infocus_payload("com.ok", 1, 10.0)),
+        (STATE_WRITTEN, 20.0, infocus_payload("com.bad", 1, bad_ts)),
+    ])
+    assert list(df["app_bundle"]) == ["com.ok"]
+    assert errors == Counter({"SegbBadTimestamp": 1})
+
+
+def test_open_close_with_wrong_wire_type_is_skipped_and_counted():
+    weird = pb_bytes(3, b"A") + pb_double(4, 20.0) + pb_bytes(6, b"com.bad")
+    df, errors = _decode_one_file([
+        (STATE_WRITTEN, 10.0, infocus_payload("com.ok", 1, 10.0)),
+        (STATE_WRITTEN, 20.0, weird),
+        (STATE_WRITTEN, 30.0, pb_varint(3, 0) + pb_bytes(6, b"com.ok2")),
+    ])
+    assert list(df["app_bundle"]) == ["com.ok", "com.ok2"]
+    assert errors == Counter({"SegbDecodeError": 1})
+
+
+def test_corrupt_zip_member_is_counted_and_other_members_decoded():
+    from port.platforms.infocus import decode_events
+
+    good = build_segb2([(STATE_WRITTEN, 10.0, infocus_payload("com.ok", 1, 10.0))])
+    victim = build_segb2([(STATE_WRITTEN, 20.0, infocus_payload("com.victim", 1, 20.0))])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+        zf.writestr("App.InFocus/local/1", good)
+        zf.writestr("App.InFocus/local/2", victim)
+    raw = bytearray(buf.getvalue())
+    at = raw.index(b"com.victim")
+    raw[at] ^= 0xFF  # member data no longer matches its zip CRC-32
+    errors: Counter = Counter()
+    df = decode_events(ArchiveSet([part("a.zip", bytes(raw))]), {}, errors)
+    assert list(df["app_bundle"]) == ["com.ok"]
+    assert errors == Counter({"ZipMemberUnreadable": 1})
+
+
+@pytest.mark.parametrize("exc", [
+    zipfile.BadZipFile("Bad CRC-32 for file 'App.InFocus/remote/UUID/1'"),
+    zlib.error("Error -3 while decompressing"),
+    MemberTooLargeError("too large"),
+    NotImplementedError("That compression method is not supported"),
+    RuntimeError("File 'x' is encrypted, password required"),
+    EOFError(),
+], ids=lambda e: type(e).__name__)
+def test_unreadable_member_errors_are_counted(exc, monkeypatch, caplog):
+    from port.platforms.infocus import decode_events
+
+    archive = ArchiveSet([_infocus_zip()])
+    real_read = archive.read_member
+
+    def read_member(path):
+        if path == "App.InFocus/local/1":
+            raise exc
+        return real_read(path)
+
+    monkeypatch.setattr(archive, "read_member", read_member)
+    errors: Counter = Counter()
+    with caplog.at_level("DEBUG"):
+        df = decode_events(archive, {}, errors)
+    assert list(df["device"]) == [REMOTE]
+    assert errors == Counter({"ZipMemberUnreadable": 1})
+    assert "UUID" not in caplog.text and "App.InFocus" not in caplog.text  # ADR-0023
+
+
+def test_duplicate_members_across_zips_are_counted():
+    from port.platforms.infocus import decode_events
+
+    errors: Counter = Counter()
+    df = decode_events(ArchiveSet([_infocus_zip("a.zip"), _infocus_zip("b.zip")]), {}, errors)
+    assert len(df) == 3
+    assert errors["DuplicateMemberAcrossParts"] == 5  # every member of the second zip
+
+
+def test_load_devices_skips_non_string_identifiers():
+    from port.platforms.infocus import load_devices
+
+    devices = load_devices(_db([
+        {"device_identifier": 12345, "me": 1, "model": "m", "platform": 1, "last_sync_date": None},
+        {"device_identifier": b"\x01\x02", "me": 0, "model": "m", "platform": 1, "last_sync_date": None},
+        {"device_identifier": "OK", "me": 0, "model": "m", "platform": 1, "last_sync_date": None},
+    ]))
+    assert set(devices) == {"OK"}
+
+
+def _garbage_after_header_db() -> bytes:
+    header = bytearray(build_sync_db(DEVICE_ROWS)[:100])
+    junk = bytearray(b"\x0d" + b"\xff" * 4095)  # "leaf page" with 0xFFFF cells
+    return bytes(header + junk)
+
+
+def test_garbage_after_header_db_is_status_one():
+    _flow, _upload, validation = _validate([_infocus_zip(), part("sync.db", _garbage_after_header_db())])
+    assert validation.get_status_code_id() == 1
+
+
+def test_validation_error_counts_reach_extraction_result():
+    bad = bytearray(build_segb2([(STATE_WRITTEN, 20.0, infocus_payload("com.bad", 1, 20.0))]))
+    bad[40] ^= 0xFF
+    z = zip_part("a.zip", [
+        ("App.InFocus/local/1", _segb(("com.apple.Safari", 1, 100.0))),
+        ("App.InFocus/local/2", bytes(bad)),
+    ])
+    flow, upload, validation = _validate([z, _db()])
+    assert validation.get_status_code_id() == 0
+    result = flow.extract_data(upload, validation)
+    assert result.errors["SegbCrcMismatch"] == 1
+
+
+def test_extraction_standalone_accepts_errors_counter():
+    from port.platforms.infocus import decode_upload, extraction, split_upload
+
+    upload = split_upload([_infocus_zip(), _db()])
+    errors: Counter = Counter({"Earlier": 2})
+    events, reason = decode_upload(upload, errors)
+    assert reason is None
+    result = extraction(upload, MagicMock(), events, errors=errors)
+    assert result.errors["Earlier"] == 2
+
+
+# --- end-to-end through FlowBuilder.start_flow() -------------------------------
+
+def _payload(type_name, **attrs):
+    p = MagicMock()
+    p.__type__ = type_name
+    for k, v in attrs.items():
+        setattr(p, k, v)
+    return p
+
+
+def _next_ui(gen, response=None):
+    """Send `response`, skip CommandSystemLog milestones, return the next other command."""
+    from port.api.commands import CommandSystemLog
+
+    cmd = next(gen) if response is None else gen.send(response)
+    while isinstance(cmd, CommandSystemLog):
+        cmd = gen.send(_payload("PayloadVoid"))
+    return cmd
+
+
+def test_start_flow_with_garbage_db_prompts_retry():
+    from port.api.commands import CommandUIRender
+    from port.platforms.infocus import InFocusFlow
+
+    gen = InFocusFlow("s").start_flow()
+    cmd = _next_ui(gen)
+    assert isinstance(cmd, CommandUIRender)  # file prompt
+    files = _payload("PayloadFiles", value=[_infocus_zip(), part("sync.db", _garbage_after_header_db())])
+    cmd = _next_ui(gen, files)
+    assert isinstance(cmd, CommandUIRender)
+    assert cmd.page.header.title.translations["en"] == "Try again"

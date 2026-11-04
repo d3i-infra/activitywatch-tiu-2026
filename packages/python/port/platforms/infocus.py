@@ -41,6 +41,8 @@ from __future__ import annotations
 
 import logging
 import struct
+import zipfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable
@@ -51,7 +53,7 @@ import port.helpers.port_helpers as ph
 from port.api.d3i_props import ExtractionResult
 from port.api.file_utils import SeekableBinaryReader
 from port.helpers import segb
-from port.helpers.archive_set import ArchiveSet
+from port.helpers.archive_set import ArchiveSet, MemberTooLargeError
 from port.helpers.flow_builder import FlowBuilder
 from port.helpers.sqlite_pages import SqliteFile, SqliteFormatError
 from port.helpers.table_extractor import load_port_config, run_extraction
@@ -91,14 +93,15 @@ def load_devices(sync_db: SeekableBinaryReader) -> dict[str, dict[str, str]]:
     """Read DevicePeer into {uuid: info}; the ``me`` row is also stored under 'local'.
 
     Raises SqliteFormatError (not a readable db) or KeyError (no DevicePeer table).
+    Rows whose ``device_identifier`` is not a non-empty string are skipped.
     """
     devices: dict[str, dict[str, str]] = {}
     for row in SqliteFile(sync_db).read_table("DevicePeer"):
         ident = row.get("device_identifier")
-        if not ident:
+        if not isinstance(ident, str) or not ident:
             continue
         info = {
-            "device_identifier": str(ident),
+            "device_identifier": ident,
             "model": _csv_str(row.get("model")),
             "platform": _csv_str(row.get("platform")),
             "last_sync_date": _csv_str(row.get("last_sync_date")),
@@ -132,18 +135,44 @@ def _text(value: object) -> str:
     return value.decode("utf-8", "replace") if isinstance(value, bytes) else ""
 
 
+def _iso(seconds: float) -> str | None:
+    """segb.cocoa_to_iso, or None for NaN/inf/out-of-datetime-range timestamps."""
+    try:
+        return segb.cocoa_to_iso(seconds)
+    except (OverflowError, ValueError):
+        return None
+
+
+# A member that cannot be read out of its zip: bad CRC / corrupt deflate stream,
+# over the per-member size guard, unsupported compression, encrypted, truncated.
+_MEMBER_READ_ERRORS = (zipfile.BadZipFile, zlib.error, MemberTooLargeError,
+                       NotImplementedError, RuntimeError, EOFError, OSError)
+
+
 def decode_events(archive: ArchiveSet, devices: dict[str, dict[str, str]], errors: Counter) -> pd.DataFrame:
     """Decode every App.InFocus event in `archive` into a FIELDS-column DataFrame.
 
     Accumulates column lists, not per-row dicts (ADR-0035). Same record
     handling, columns and sort order as segb_infocus.py's ``extract``.
-    Counts problems in `errors`: SegbCrcMismatch, SegbDecodeError, SegbBadFile.
+    Counts problems in `errors` and skips the affected record/file:
+    SegbCrcMismatch, SegbDecodeError (bad protobuf or ``open_close`` not a
+    varint), SegbBadTimestamp, SegbBadFile, ZipMemberUnreadable, plus the
+    archive set's duplicate-member counts (as ZipArchiveReader merges them).
+    Never raises on malformed member contents.
     """
+    duplicates = getattr(archive, "duplicates", None)
+    if duplicates is not None:
+        errors.update(duplicates)
     cols: dict[str, list] = {f: [] for f in FIELDS}
     for member in archive.members:
         if not is_segb_member(member):
             continue
-        buf = archive.read_member(member)
+        try:
+            buf = archive.read_member(member)
+        except _MEMBER_READ_ERRORS as e:
+            errors["ZipMemberUnreadable"] += 1
+            logger.info("InFocus: unreadable zip member: %s", type(e).__name__)  # no path (ADR-0023)
+            continue
         if segb.segb_version(buf) is None:
             continue
         dev_key = device_of(member)
@@ -162,10 +191,19 @@ def decode_events(archive: ArchiveSet, devices: dict[str, dict[str, str]], error
                 except (ValueError, struct.error):
                     errors["SegbDecodeError"] += 1
                     continue
+                open_close = p.get(3, 0)
+                if not isinstance(open_close, int):
+                    errors["SegbDecodeError"] += 1  # field 3 with a non-varint wire type
+                    continue
+                timestamp = _iso(rec.timestamp)
                 ts = p.get(4)
-                cols["timestamp"].append(segb.cocoa_to_iso(rec.timestamp))
-                cols["payload_time"].append(segb.cocoa_to_iso(ts) if isinstance(ts, float) else "")
-                cols["open_close"].append(p.get(3, 0))
+                payload_time = _iso(ts) if isinstance(ts, float) else ""
+                if timestamp is None or payload_time is None:
+                    errors["SegbBadTimestamp"] += 1
+                    continue
+                cols["timestamp"].append(timestamp)
+                cols["payload_time"].append(payload_time)
+                cols["open_close"].append(open_close)
                 cols["app_bundle"].append(_text(p.get(6)))
                 cols["app_version"].append(_text(p.get(9)))
                 cols["build"].append(_text(p.get(10)))
@@ -271,7 +309,7 @@ def decode_upload(upload: InFocusUpload, errors: Counter) -> tuple[pd.DataFrame,
         return empty, f"expected exactly one .db, got {len(upload.sync_dbs)}"
     try:
         devices = load_devices(upload.sync_dbs[0])
-    except (SqliteFormatError, KeyError, struct.error) as e:
+    except (SqliteFormatError, KeyError) as e:
         return empty, f"sync.db unreadable ({type(e).__name__})"
     if not devices:
         return empty, "sync.db has no DevicePeer rows"
@@ -282,11 +320,13 @@ def decode_upload(upload: InFocusUpload, errors: Counter) -> tuple[pd.DataFrame,
 
 
 def extraction(upload: InFocusUpload, validation: ValidateInput,
-               events: pd.DataFrame | None = None) -> ExtractionResult:
-    """Build the donation tables. `events` is the frame decoded during validation;
-    when omitted (direct callers, tests) the upload is decoded here."""
+               events: pd.DataFrame | None = None, errors: Counter | None = None) -> ExtractionResult:
+    """Build the donation tables. `events` is the frame decoded during validation
+    and `errors` the counter that decode filled; when `events` is omitted (direct
+    callers, tests) the upload is decoded here into `errors` (or a fresh Counter)."""
     config = load_port_config(EXTRACTOR_REGISTRY, "infocus")
-    errors: Counter = Counter()
+    if errors is None:
+        errors = Counter()
     if events is None:
         events, _reason = decode_upload(upload, errors)
     return run_extraction(events, errors, config)
@@ -300,6 +340,7 @@ class InFocusFlow(FlowBuilder):
     def __init__(self, session_id: str):
         super().__init__(session_id, "InFocus")
         self._events: pd.DataFrame | None = None
+        self._errors: Counter = Counter()
 
     def generate_file_prompt(self):
         return ph.generate_file_prompt(".zip,.db,application/zip", multiple=True)
@@ -309,7 +350,8 @@ class InFocusFlow(FlowBuilder):
 
     def validate_file(self, upload: InFocusUpload) -> ValidateInput:
         validation = ValidateInput(STATUS_CODES, [])
-        events, reason = decode_upload(upload, Counter())
+        self._errors = Counter()
+        events, reason = decode_upload(upload, self._errors)
         if reason is None:
             self._events = events
             validation.set_current_status_code_by_id(0)
@@ -320,7 +362,7 @@ class InFocusFlow(FlowBuilder):
         return validation
 
     def extract_data(self, upload: InFocusUpload, validation: ValidateInput) -> ExtractionResult:
-        return extraction(upload, validation, self._events)
+        return extraction(upload, validation, self._events, errors=self._errors)
 
 
 def process(session_id: str):
