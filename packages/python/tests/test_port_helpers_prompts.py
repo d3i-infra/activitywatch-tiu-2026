@@ -93,3 +93,22 @@ def test_retry_prompt_multiple_ok_cancel_labels_unchanged():
     multi = ph.generate_retry_prompt("Google", multiple=True).toDict()
     assert single["ok"]["translations"] == multi["ok"]["translations"]
     assert single["cancel"]["translations"] == multi["cancel"]["translations"]
+
+
+def test_multi_prompt_accepts_platform_description_and_example():
+    from port.api import props
+
+    desc = props.Translatable({"en": "Select a and b."})
+    example = props.Translatable({"en": "Example: a, b"})
+    d = ph.generate_file_prompt(".zip", multiple=True, description=desc, example=example).toDict()
+    assert d["description"]["translations"] == {"en": "Select a and b."}
+    assert d["example"]["translations"] == {"en": "Example: a, b"}
+
+
+def test_retry_prompt_accepts_platform_text_and_keeps_buttons():
+    from port.api import props
+
+    d = ph.generate_retry_prompt("X", multiple=True, text=props.Translatable({"en": "Custom."})).toDict()
+    assert d["text"]["translations"] == {"en": "Custom."}
+    assert d["ok"]["translations"]["en"] == "Try again"
+    assert d["cancel"]["translations"]["en"] == "Continue"

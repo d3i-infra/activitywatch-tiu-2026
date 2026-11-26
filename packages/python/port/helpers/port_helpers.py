@@ -44,7 +44,9 @@ def render_page(
     return CommandUIRender(page)
 
 
-def generate_retry_prompt(platform_name: str, multiple: bool = False) -> props.PropsUIPromptConfirm:
+def generate_retry_prompt(
+    platform_name: str, multiple: bool = False, text: props.Translatable | None = None
+) -> props.PropsUIPromptConfirm:
     """
     Generate a multilingual retry prompt for file processing errors.
 
@@ -62,9 +64,14 @@ def generate_retry_prompt(platform_name: str, multiple: bool = False) -> props.P
             select ALL the files again, since a multi-part upload (e.g. Google
             Takeout) must be resubmitted as a complete set, not one part.
             Defaults to False.
+        text (props.Translatable, optional): Platform-specific copy that
+            replaces the generic message, e.g. one that says what was wrong
+            with the upload and what to try instead. The buttons are unchanged.
     """
 
-    if multiple:
+    if text is not None:
+        pass
+    elif multiple:
         text = props.Translatable(
             {
                 "en": f"Unfortunately, we cannot process your {platform_name} files. Continue, if you are sure that you selected the right files. Try again to select ALL the files.",
@@ -94,7 +101,10 @@ def generate_retry_prompt(platform_name: str, multiple: bool = False) -> props.P
 
 
 def generate_file_prompt(
-    extensions: str, multiple: bool = False
+    extensions: str,
+    multiple: bool = False,
+    description: props.Translatable | None = None,
+    example: props.Translatable | None = None,
 ) -> props.PropsUIPromptFileInput | d3i_props.PropsUIPromptFileInputMultiple:
     """
     Generates a file input prompt for selecting file(s) for a platform.
@@ -112,6 +122,10 @@ def generate_file_prompt(
             For example: "application/zip, text/plain, application/json"
         multiple (bool, optional): Whether to allow multiple file selection.
             Defaults to False.
+        description (props.Translatable, optional): Platform-specific
+            instruction that replaces the generic (Google-Takeout-worded) copy.
+        example (props.Translatable, optional): Platform-specific greyed-out
+            example for the multi-file prompt; ignored when multiple=False.
 
     Returns:
         props.PropsUIPromptFileInput | d3i_props.PropsUIPromptFileInputMultiple:
@@ -121,7 +135,7 @@ def generate_file_prompt(
     """
     # de/it/nl copy below: register standardized on formal Lei (it), Download-Anleitung
     # unified (de), Dutch compounds per Taalunie (nl) — reviewed 2026-08-27.
-    description = props.Translatable(
+    default_description = props.Translatable(
         {
             "en": "Please follow the download instructions and choose the file that you stored on your device.",
             "nl": "Volg de downloadinstructies en kies het bestand dat u op uw apparaat heeft opgeslagen.",
@@ -131,7 +145,7 @@ def generate_file_prompt(
         }
     )
     if multiple:
-        description = props.Translatable({
+        default_description = props.Translatable({
             "en": "Please follow the download instructions and select ALL the files you received — Google Takeout usually delivers several zip files that belong together.",
             "nl": "Volg de downloadinstructies en selecteer ALLE bestanden die u heeft ontvangen — Google Takeout levert meestal meerdere zipbestanden die bij elkaar horen.",
             "de": "Bitte folgen Sie der Download-Anleitung und wählen Sie ALLE erhaltenen Dateien aus — Google Takeout liefert meist mehrere zusammengehörige ZIP-Dateien.",
@@ -141,16 +155,22 @@ def generate_file_prompt(
         # Keeps the filename portion identical across locales — only the
         # leading "Example"/"Voorbeeld"/... word is translated — matching
         # the Google Takeout chunked-export naming shape (see ADR-0040).
-        example = props.Translatable({
+        default_example = props.Translatable({
             "en": "Example: takeout-...-1-001.zip, takeout-...-2-001.zip",
             "nl": "Voorbeeld: takeout-...-1-001.zip, takeout-...-2-001.zip",
             "de": "Beispiel: takeout-...-1-001.zip, takeout-...-2-001.zip",
             "it": "Esempio: takeout-...-1-001.zip, takeout-...-2-001.zip",
             "es": "Ejemplo: takeout-...-1-001.zip, takeout-...-2-001.zip",
         })
-        return d3i_props.PropsUIPromptFileInputMultiple(description, extensions, example=example)
+        return d3i_props.PropsUIPromptFileInputMultiple(
+            default_description if description is None else description,
+            extensions,
+            example=default_example if example is None else example,
+        )
 
-    return props.PropsUIPromptFileInput(description, extensions)
+    return props.PropsUIPromptFileInput(
+        default_description if description is None else description, extensions
+    )
 
 
 def generate_review_data_prompt(

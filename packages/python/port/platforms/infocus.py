@@ -15,11 +15,19 @@ Participants upload, on the multi-file screen:
   ``DevicePeer`` table says which device each UUID is.
 
 Validation is "there are results": the upload is valid only when the
-``sync.db`` has device rows and decoding yields at least one event.
+``sync.db`` has device rows and decoding yields at least one event from an
+iPhone or a Mac. An invalid upload gets a retry prompt that says what was
+wrong (no ``sync.db``, no zip, unreadable file, only iPad/Watch data, ...)
+and what to try instead (``RETRY_TEXT``).
 
-Ported from the standalone ``segb_infocus.py`` script; the donated table has
-exactly that script's 13 CSV columns, with values formatted as its CSV
-writer would. Rows are raw events (opens/closes are not paired into
+Decoding is ported from the standalone ``segb_infocus.py`` script:
+``decode_events`` yields exactly that script's 13 CSV columns, with values
+formatted as its CSV writer would (the canary compares against its output).
+The donation is two tables built from that frame, one for iPhones and one
+for Macs, each keeping only event time, open/close, app, device type and
+(iPhone only) UI context. The device type comes from ``DevicePeer.platform``
+(``DEVICE_TYPES``); events from any other device (iPad, Apple Watch,
+unknown) are dropped. Rows are raw events (opens/closes are not paired into
 sessions); deleted records are not output. ``sync.db-wal`` side files are
 not read.
 
@@ -49,6 +57,7 @@ from typing import Callable
 
 import pandas as pd
 
+import port.api.props as props
 import port.helpers.port_helpers as ph
 from port.api.d3i_props import ExtractionResult
 from port.api.file_utils import SeekableBinaryReader
@@ -66,6 +75,15 @@ FIELDS = ["timestamp", "payload_time", "open_close", "app_bundle", "app_version"
           "device_platform", "last_sync_date", "source_file"]
 SORT_KEYS = ["device", "timestamp", "open_close", "app_bundle"]
 
+#: ``DevicePeer.platform`` code -> device type kept in the donation. Codes seen
+#: in real sync.db files: 1 iPad, 2 iPhone (iOS builds), 3 and 4 Mac (macOS
+#: builds). Every other code (iPad, Apple Watch, unknown) is not donated.
+DEVICE_TYPES = {"2": "iPhone", "3": "Mac", "4": "Mac"}
+
+#: ``open_close`` value -> label donated in the device tables. Any other value
+#: (not seen in real data) is kept as its number, as text.
+OPEN_CLOSE_LABELS = {1: "Opened", 0: "Closed"}
+
 
 @dataclass
 class InFocusUpload:
@@ -73,13 +91,14 @@ class InFocusUpload:
 
     archive: ArchiveSet
     sync_dbs: list[SeekableBinaryReader] = field(default_factory=list)
+    zip_count: int = 0
 
 
 def split_upload(parts: list) -> InFocusUpload:
     """Keep ``*.db`` parts as raw readers; union every other part as a zip (may raise BadZipFile)."""
     dbs = [p for p in parts if str(getattr(p, "name", "")).lower().endswith(".db")]
     zips = [p for p in parts if not any(p is d for d in dbs)]
-    return InFocusUpload(ArchiveSet(zips), dbs)
+    return InFocusUpload(ArchiveSet(zips), dbs, len(zips))
 
 
 # --- devices (sync.db) -------------------------------------------------------
@@ -225,75 +244,124 @@ def decode_events(archive: ArchiveSet, devices: dict[str, dict[str, str]], error
 
 # --- extractor -----------------------------------------------------------------
 
-def infocus_events_to_df(events: pd.DataFrame, errors: Counter) -> pd.DataFrame:
-    """Return the decoded App.InFocus events (already built during validation).
+def device_types(events: pd.DataFrame) -> pd.Series:
+    """Per-event device type ('iPhone' / 'Mac'), or NaN for any other device."""
+    return events["device_platform"].map(DEVICE_TYPES)
 
-    The ``reader`` slot of ``run_extraction`` carries the decoded DataFrame
-    (as ActivityWatch passes its bucket list), so the upload is decoded once.
+
+def _device_table(events: pd.DataFrame, kind: str, columns: list[str]) -> pd.DataFrame:
+    """The events of one device type, reduced to `columns`, with ``device`` = `kind`."""
+    if events.empty:
+        return pd.DataFrame(columns=columns)
+    rows = events[device_types(events) == kind]
+    labels = [OPEN_CLOSE_LABELS.get(v, str(v)) for v in rows["open_close"].tolist()]
+    return rows.assign(device=kind, open_close=labels)[columns].reset_index(drop=True)
+
+
+def infocus_iphone_to_df(events: pd.DataFrame, errors: Counter) -> pd.DataFrame:
+    """App focus events from the participant's iPhone(s).
+
+    The ``reader`` slot of ``run_extraction`` carries the frame decoded during
+    validation (as ActivityWatch passes its bucket list), so the upload is
+    decoded once.
 
     Table documentation::
 
         {
-          "summary": "Each row is one app focus event: an app gaining (1) or losing (0) focus on one of the participant's Apple devices.",
-          "source_file": "App.InFocus SEGB files (local/<n>, remote/<UUID>/<n>) in the uploaded zips; device details from DevicePeer in sync.db",
+          "summary": "Each row is one app focus event on the participant's iPhone: an app gaining focus (Opened) or losing it (Closed).",
+          "source_file": "App.InFocus SEGB files (local/<n>, remote/<UUID>/<n>) in the uploaded zips; device type from DevicePeer.platform in sync.db (2 = iPhone)",
           "columns": {
             "timestamp": "UTC event time from the SEGB record.",
-            "payload_time": "UTC event time from the event payload (usually equal to timestamp).",
-            "open_close": "1 = app gained focus, 0 = app lost focus.",
-            "app_bundle": "App bundle identifier, e.g. com.apple.Safari.",
-            "app_version": "App short version string (may be empty).",
-            "build": "App build version string (may be empty).",
+            "open_close": "'Opened' = app gained focus, 'Closed' = app lost focus.",
+            "app_bundle": "App bundle identifier, e.g. com.apple.mobilesafari.",
             "ui_context": "iOS scene/UI context, when present.",
-            "device": "'local' for the device the data came from, otherwise the remote device UUID.",
-            "device_identifier": "Device UUID from sync.db.",
-            "device_os_build": "OS build of the device (DevicePeer.model), e.g. 25B78.",
-            "device_platform": "Device platform code from sync.db (seen: 1 iPad, 2 iPhone, 3/4 Mac).",
-            "last_sync_date": "Last sync time of the device, Unix seconds.",
-            "source_file": "Path of the SEGB file inside the uploaded zip."
+            "device": "Device type, always 'iPhone' in this table."
           }
         }
 
     Table config::
 
         {
-          "id": "infocus_events",
+          "id": "infocus_iphone",
           "title": {
-            "en": "App focus events",
-            "nl": "App-focusgebeurtenissen"
+            "en": "App use on your iPhone",
+            "nl": "Appgebruik op uw iPhone"
           },
           "description": {
-            "en": "This table lists every moment an app came into or went out of focus on your Apple devices, with the device it happened on.",
-            "nl": "Deze tabel toont elk moment waarop een app op de voorgrond kwam of naar de achtergrond ging op je Apple-apparaten, met het apparaat waarop dat gebeurde."
+            "en": "This table lists every moment an app came into focus (opened) or went out of focus (closed) on your iPhone.",
+            "nl": "Deze tabel toont elk moment waarop een app op uw iPhone op de voorgrond kwam (geopend) of naar de achtergrond ging (gesloten)."
           },
           "headers": {
-            "timestamp":         {"en": "Time",                "nl": "Tijdstip"},
-            "payload_time":      {"en": "Event time",          "nl": "Gebeurtenistijd"},
-            "open_close":        {"en": "Opened (1) / closed (0)", "nl": "Geopend (1) / gesloten (0)"},
-            "app_bundle":        {"en": "App",                 "nl": "App"},
-            "app_version":       {"en": "App version",         "nl": "Appversie"},
-            "build":             {"en": "App build",           "nl": "App-build"},
-            "ui_context":        {"en": "UI context",          "nl": "UI-context"},
-            "device":            {"en": "Device",              "nl": "Apparaat"},
-            "device_identifier": {"en": "Device ID",           "nl": "Apparaat-ID"},
-            "device_os_build":   {"en": "OS build",            "nl": "OS-build"},
-            "device_platform":   {"en": "Device type",         "nl": "Apparaattype"},
-            "last_sync_date":    {"en": "Last sync",           "nl": "Laatste synchronisatie"},
-            "source_file":       {"en": "Source file",         "nl": "Bronbestand"}
+            "timestamp":  {"en": "Event time",              "nl": "Tijdstip"},
+            "open_close": {"en": "Opened / closed",         "nl": "Geopend / gesloten"},
+            "app_bundle": {"en": "App",                     "nl": "App"},
+            "ui_context": {"en": "UI context",              "nl": "UI-context"},
+            "device":     {"en": "Device",                  "nl": "Apparaat"}
           },
           "visualizations": [
             {
-              "title": {"en": "Apps used", "nl": "Gebruikte apps"},
+              "title": {"en": "Apps used on your iPhone", "nl": "Gebruikte apps op uw iPhone"},
               "type": "wordcloud",
               "textColumn": "app_bundle"
             }
           ]
         }
     """
-    return events
+    return _device_table(events, "iPhone", IPHONE_COLUMNS)
 
+
+def infocus_mac_to_df(events: pd.DataFrame, errors: Counter) -> pd.DataFrame:
+    """App focus events from the participant's Mac(s).
+
+    Table documentation::
+
+        {
+          "summary": "Each row is one app focus event on the participant's Mac: an app gaining focus (Opened) or losing it (Closed).",
+          "source_file": "App.InFocus SEGB files (local/<n>, remote/<UUID>/<n>) in the uploaded zips; device type from DevicePeer.platform in sync.db (3 or 4 = Mac)",
+          "columns": {
+            "timestamp": "UTC event time from the SEGB record.",
+            "open_close": "'Opened' = app gained focus, 'Closed' = app lost focus.",
+            "app_bundle": "App bundle identifier, e.g. com.apple.Safari.",
+            "device": "Device type, always 'Mac' in this table."
+          }
+        }
+
+    Table config::
+
+        {
+          "id": "infocus_mac",
+          "title": {
+            "en": "App use on your Mac",
+            "nl": "Appgebruik op uw Mac"
+          },
+          "description": {
+            "en": "This table lists every moment an app came into focus (opened) or went out of focus (closed) on your Mac.",
+            "nl": "Deze tabel toont elk moment waarop een app op uw Mac op de voorgrond kwam (geopend) of naar de achtergrond ging (gesloten)."
+          },
+          "headers": {
+            "timestamp":  {"en": "Event time",              "nl": "Tijdstip"},
+            "open_close": {"en": "Opened / closed",         "nl": "Geopend / gesloten"},
+            "app_bundle": {"en": "App",                     "nl": "App"},
+            "device":     {"en": "Device",                  "nl": "Apparaat"}
+          },
+          "visualizations": [
+            {
+              "title": {"en": "Apps used on your Mac", "nl": "Gebruikte apps op uw Mac"},
+              "type": "wordcloud",
+              "textColumn": "app_bundle"
+            }
+          ]
+        }
+    """
+    return _device_table(events, "Mac", MAC_COLUMNS)
+
+
+IPHONE_COLUMNS = ["timestamp", "open_close", "app_bundle", "ui_context", "device"]
+MAC_COLUMNS = ["timestamp", "open_close", "app_bundle", "device"]
 
 EXTRACTOR_REGISTRY: dict[str, Callable[..., pd.DataFrame]] = {
-    "infocus_events_to_df": infocus_events_to_df,
+    "infocus_iphone_to_df": infocus_iphone_to_df,
+    "infocus_mac_to_df": infocus_mac_to_df,
 }
 
 STATUS_CODES = [
@@ -301,21 +369,88 @@ STATUS_CODES = [
     StatusCode(id=1, description="No InFocus events or device information"),
 ]
 
+_TRY_AGAIN: props.Translations = {
+    "en": ' Choose "Try again" to select the files again, or "Continue" to skip this step.',
+    "nl": ' Kies "Probeer opnieuw" om de bestanden opnieuw te selecteren, of "Doorgaan" om deze stap over te slaan.',
+}
+
+#: Why an upload was rejected (the reason keys ``decode_upload`` returns, plus
+#: ``bad_zip`` from ``build_upload``) -> what the participant is told: what
+#: went wrong and what to try instead. The keys are also the PII-free log text.
+RETRY_TEXT: dict[str, props.Translations] = {
+    "no_db": {
+        "en": 'We could not find the "sync.db" file in your selection. Please select both the "sync.db" file and the "App.InFocus.zip" zip file at the same time: hold Cmd (Mac) or Ctrl (Windows) while clicking to select more than one file.',
+        "nl": 'We konden het bestand "sync.db" niet vinden in uw selectie. Selecteer zowel het bestand "sync.db" als het zipbestand "App.InFocus.zip" tegelijk: houd Cmd (Mac) of Ctrl (Windows) ingedrukt terwijl u klikt om meer dan één bestand te selecteren.',
+    },
+    "multiple_db": {
+        "en": 'You selected more than one ".db" file. Please select only the file named "sync.db", together with the "App.InFocus.zip" zip file.',
+        "nl": 'U heeft meer dan één ".db"-bestand geselecteerd. Selecteer alleen het bestand met de naam "sync.db", samen met het zipbestand "App.InFocus.zip".',
+    },
+    "no_zip": {
+        "en": 'We could not find the "App.InFocus.zip" zip file in your selection. Please select both the "sync.db" file and the "App.InFocus.zip" zip file. If you do not have the zip file yet, first compress the "App.InFocus" folder as described in the instructions.',
+        "nl": 'We konden het zipbestand "App.InFocus.zip" niet vinden in uw selectie. Selecteer zowel het bestand "sync.db" als het zipbestand "App.InFocus.zip". Heeft u het zipbestand nog niet? Comprimeer dan eerst de map "App.InFocus" zoals beschreven in de instructies.',
+    },
+    "bad_zip": {
+        "en": 'One of the files you selected could not be opened as a zip file. Please select only "sync.db" and "App.InFocus.zip", and no other files (such as "sync.db-wal" or "sync.db-shm"). If that does not help, compress the "App.InFocus" folder again and select the new zip file.',
+        "nl": 'Een van de geselecteerde bestanden kon niet als zipbestand worden geopend. Selecteer alleen "sync.db" en "App.InFocus.zip", en geen andere bestanden (zoals "sync.db-wal" of "sync.db-shm"). Helpt dat niet? Comprimeer dan de map "App.InFocus" opnieuw en selecteer het nieuwe zipbestand.',
+    },
+    "db_unreadable": {
+        "en": 'The ".db" file you selected is not the "sync.db" file we need, or it is damaged. Please select the "sync.db" file from the Biome "sync" folder, as described in the instructions.',
+        "nl": 'Het geselecteerde ".db"-bestand is niet het "sync.db"-bestand dat we nodig hebben, of het is beschadigd. Selecteer het bestand "sync.db" uit de Biome-map "sync", zoals beschreven in de instructies.',
+    },
+    "no_devices": {
+        "en": 'The "sync.db" file you selected does not contain any device information. Please make sure you selected the "sync.db" file from the Biome "sync" folder on your Mac, as described in the instructions.',
+        "nl": 'Het geselecteerde bestand "sync.db" bevat geen apparaatgegevens. Controleer of u het bestand "sync.db" uit de Biome-map "sync" op uw Mac heeft geselecteerd, zoals beschreven in de instructies.',
+    },
+    "no_events": {
+        "en": 'We found no app usage data in the zip file you selected. Please make sure you compressed the whole "App.InFocus" folder (not a single file inside it, or a different folder) and select that zip file together with "sync.db".',
+        "nl": 'We hebben geen gegevens over appgebruik gevonden in het geselecteerde zipbestand. Controleer of u de hele map "App.InFocus" heeft gecomprimeerd (niet één bestand daarin, of een andere map) en selecteer dat zipbestand samen met "sync.db".',
+    },
+    "no_iphone_or_mac": {
+        "en": 'Your files only contain app usage from devices other than an iPhone or a Mac (for example an iPad or an Apple Watch). We can only use data from an iPhone or a Mac. Please make sure you copied both files from your Mac, as described in the instructions.',
+        "nl": 'Uw bestanden bevatten alleen appgebruik van andere apparaten dan een iPhone of Mac (bijvoorbeeld een iPad of Apple Watch). We kunnen alleen gegevens van een iPhone of Mac gebruiken. Controleer of u beide bestanden van uw Mac heeft gekopieerd, zoals beschreven in de instructies.',
+    },
+}
+
+FILE_PROMPT_TEXT: props.Translations = {
+    "en": 'Please select both the "sync.db" file as well as the "App.InFocus.zip" zip file.',
+    "nl": 'Selecteer zowel het bestand "sync.db" als het zipbestand "App.InFocus.zip".',
+}
+FILE_PROMPT_EXAMPLE: props.Translations = {
+    "en": "Example: sync.db, App.InFocus.zip",
+    "nl": "Voorbeeld: sync.db, App.InFocus.zip",
+}
+
+
+def retry_text(reason: str) -> props.Translatable:
+    """The retry-prompt copy for a rejection `reason` (a ``RETRY_TEXT`` key)."""
+    text = RETRY_TEXT[reason]
+    return props.Translatable({
+        "en": text["en"] + _TRY_AGAIN["en"],
+        "nl": text["nl"] + _TRY_AGAIN["nl"],
+    })
+
 
 def decode_upload(upload: InFocusUpload, errors: Counter) -> tuple[pd.DataFrame, str | None]:
-    """Decode the upload; returns (events, None) or (empty frame, PII-free reason)."""
+    """Decode the upload; returns (events, None) or (empty/unusable frame, a ``RETRY_TEXT`` key)."""
     empty = pd.DataFrame(columns=FIELDS)
-    if len(upload.sync_dbs) != 1:
-        return empty, f"expected exactly one .db, got {len(upload.sync_dbs)}"
+    if not upload.sync_dbs:
+        return empty, "no_db"
+    if len(upload.sync_dbs) > 1:
+        return empty, "multiple_db"
+    if upload.zip_count == 0:
+        return empty, "no_zip"
     try:
         devices = load_devices(upload.sync_dbs[0])
-    except (SqliteFormatError, KeyError) as e:
-        return empty, f"sync.db unreadable ({type(e).__name__})"
+    except (SqliteFormatError, KeyError):
+        return empty, "db_unreadable"
     if not devices:
-        return empty, "sync.db has no DevicePeer rows"
+        return empty, "no_devices"
     events = decode_events(upload.archive, devices, errors)
     if events.empty:
-        return events, "no App.InFocus events decoded"
+        return events, "no_events"
+    if device_types(events).isna().all():
+        return events, "no_iphone_or_mac"
     return events, None
 
 
@@ -341,17 +476,37 @@ class InFocusFlow(FlowBuilder):
         super().__init__(session_id, "InFocus")
         self._events: pd.DataFrame | None = None
         self._errors: Counter = Counter()
+        self._reason: str | None = None
+        self.UI_TEXT["submit_file_header"] = props.Translatable({
+            "en": "Select your InFocus files",
+            "nl": "Selecteer uw InFocus-bestanden",
+        })
 
     def generate_file_prompt(self):
-        return ph.generate_file_prompt(".zip,.db,application/zip", multiple=True)
+        return ph.generate_file_prompt(
+            ".zip,.db,application/zip",
+            multiple=True,
+            description=props.Translatable(FILE_PROMPT_TEXT),
+            example=props.Translatable(FILE_PROMPT_EXAMPLE),
+        )
+
+    def generate_retry_prompt(self):
+        if self._reason is None:
+            return super().generate_retry_prompt()
+        return ph.generate_retry_prompt(self.platform_name, multiple=True, text=retry_text(self._reason))
 
     def build_upload(self, parts: list) -> InFocusUpload:
-        return split_upload(parts)
+        try:
+            return split_upload(parts)
+        except zipfile.BadZipFile:
+            self._reason = "bad_zip"  # FlowBuilder turns this into the retry prompt
+            raise
 
     def validate_file(self, upload: InFocusUpload) -> ValidateInput:
         validation = ValidateInput(STATUS_CODES, [])
         self._errors = Counter()
         events, reason = decode_upload(upload, self._errors)
+        self._reason = reason
         if reason is None:
             self._events = events
             validation.set_current_status_code_by_id(0)

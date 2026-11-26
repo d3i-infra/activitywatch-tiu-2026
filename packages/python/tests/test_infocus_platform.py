@@ -146,7 +146,7 @@ def test_standard_platform_interface():
 
     assert callable(infocus.extraction)
     assert callable(infocus.process)
-    assert "infocus_events_to_df" in infocus.EXTRACTOR_REGISTRY
+    assert set(infocus.EXTRACTOR_REGISTRY) == {"infocus_iphone_to_df", "infocus_mac_to_df"}
 
 
 def test_flow_build_upload_uses_split_upload():
@@ -174,27 +174,125 @@ def _validate(parts):
     return flow, upload, flow.validate_file(upload)
 
 
-def test_valid_upload_is_status_zero_and_extracts_one_table():
+def test_valid_upload_is_status_zero_and_extracts_iphone_and_mac_tables():
     flow, upload, validation = _validate([_infocus_zip(), _db()])
     assert validation.get_status_code_id() == 0
     result = flow.extract_data(upload, validation)
-    assert [t.id for t in result.tables] == ["infocus_events"]
-    df = result.tables[0].data_frame
-    assert len(df) == 3
-    from port.platforms.infocus import FIELDS
-    assert list(df.columns) == FIELDS
+    tables = {t.id: t.data_frame for t in result.tables}
+    assert list(tables) == ["infocus_iphone", "infocus_mac"]
+
+    iphone, mac = tables["infocus_iphone"], tables["infocus_mac"]
+    assert list(iphone.columns) == ["timestamp", "open_close", "app_bundle", "ui_context", "device"]
+    assert list(mac.columns) == ["timestamp", "open_close", "app_bundle", "device"]
+    assert list(iphone["app_bundle"]) == ["com.apple.mobilemail"]  # remote device, platform 2
+    assert list(mac["app_bundle"]) == ["com.apple.Safari", "com.apple.Safari"]  # local, platform 3
+    assert list(mac["open_close"]) == ["Opened", "Closed"]
+    assert list(iphone["open_close"]) == ["Opened"]
+    assert set(iphone["device"]) == {"iPhone"} and set(mac["device"]) == {"Mac"}
 
 
-@pytest.mark.parametrize("make_parts", [
-    lambda: [_infocus_zip()],                                   # no sync.db
-    lambda: [_infocus_zip(), _db(), _db(name="other.db")],     # two sync.db
-    lambda: [_infocus_zip(), part("sync.db", b"not sqlite" * 20)],  # unreadable db
-    lambda: [_infocus_zip(), _db(rows=[])],                    # no DevicePeer rows
-    lambda: [zip_part("empty.zip", [("readme.txt", b"hi")]), _db()],  # no events
-], ids=["no-db", "two-dbs", "bad-db", "no-devices", "no-events"])
-def test_invalid_uploads_are_status_one(make_parts):
-    _flow, _upload, validation = _validate(make_parts())
+def test_tables_have_their_own_wordcloud_on_app():
+    flow, upload, validation = _validate([_infocus_zip(), _db()])
+    for table in flow.extract_data(upload, validation).tables:
+        assert [(v["type"], v["textColumn"]) for v in table.visualizations] == [("wordcloud", "app_bundle")]
+
+
+IPAD = "CCCC-IPAD"
+WATCH = "DDDD-WATCH"
+
+
+def _mixed_zip():
+    return zip_part("App.InFocus.zip", [
+        ("App.InFocus/local/1", _segb(("com.apple.Safari", 1, 100.0))),
+        (f"App.InFocus/remote/{REMOTE}/1", _segb(("com.apple.mobilemail", 1, 50.0))),
+        (f"App.InFocus/remote/{IPAD}/1", _segb(("com.ipad.app", 1, 60.0))),
+        (f"App.InFocus/remote/{WATCH}/1", _segb(("com.watch.app", 1, 70.0))),
+        ("App.InFocus/remote/UNKNOWN-UUID/1", _segb(("com.unknown.app", 1, 80.0))),
+    ])
+
+
+MIXED_ROWS = DEVICE_ROWS + [
+    {"device_identifier": IPAD, "me": 0, "model": "23B85", "platform": 1, "last_sync_date": None},
+    {"device_identifier": WATCH, "me": 0, "model": "23R1", "platform": 6, "last_sync_date": None},
+]
+
+
+def test_other_devices_are_not_donated():
+    flow, upload, validation = _validate([_mixed_zip(), _db(rows=MIXED_ROWS)])
+    assert validation.get_status_code_id() == 0
+    apps = {app for t in flow.extract_data(upload, validation).tables for app in t.data_frame["app_bundle"]}
+    assert apps == {"com.apple.Safari", "com.apple.mobilemail"}
+
+
+@pytest.mark.parametrize("code", [3, 4])
+def test_both_mac_platform_codes_count_as_mac(code):
+    rows = [{**DEVICE_ROWS[0], "platform": code}]
+    zip_ = zip_part("App.InFocus.zip", [("App.InFocus/local/1", _segb(("com.apple.Safari", 1, 100.0)))])
+    flow, upload, validation = _validate([zip_, _db(rows=rows)])
+    assert [t.id for t in flow.extract_data(upload, validation).tables] == ["infocus_mac"]
+
+
+def test_only_mac_data_gives_only_the_mac_table():
+    zip_ = zip_part("App.InFocus.zip", [("App.InFocus/local/1", _segb(("com.apple.Safari", 1, 100.0)))])
+    flow, upload, validation = _validate([zip_, _db()])
+    assert [t.id for t in flow.extract_data(upload, validation).tables] == ["infocus_mac"]
+
+
+def _ipad_only():
+    rows = [{**DEVICE_ROWS[0], "platform": 1}]
+    zip_ = zip_part("App.InFocus.zip", [("App.InFocus/local/1", _segb(("com.ipad.app", 1, 100.0)))])
+    return [zip_, _db(rows=rows)]
+
+
+@pytest.mark.parametrize("make_parts, reason", [
+    (lambda: [_infocus_zip()], "no_db"),
+    (lambda: [_infocus_zip(), _db(), _db(name="other.db")], "multiple_db"),
+    (lambda: [_db()], "no_zip"),
+    (lambda: [_infocus_zip(), part("sync.db", b"not sqlite" * 20)], "db_unreadable"),
+    (lambda: [_infocus_zip(), _db(rows=[])], "no_devices"),
+    (lambda: [zip_part("empty.zip", [("readme.txt", b"hi")]), _db()], "no_events"),
+    (_ipad_only, "no_iphone_or_mac"),
+], ids=["no-db", "two-dbs", "no-zip", "bad-db", "no-devices", "no-events", "ipad-only"])
+def test_invalid_uploads_are_status_one_with_a_reason(make_parts, reason):
+    flow, _upload, validation = _validate(make_parts())
     assert validation.get_status_code_id() == 1
+    assert flow._reason == reason
+    text = flow.generate_retry_prompt().text.translations
+    from port.platforms.infocus import RETRY_TEXT
+    assert set(text) == {"en", "nl"}
+    for lang in ("en", "nl"):
+        assert text[lang].startswith(RETRY_TEXT[reason][lang])
+
+
+def test_every_retry_text_has_english_and_dutch():
+    from port.platforms.infocus import RETRY_TEXT, retry_text
+
+    for reason in RETRY_TEXT:
+        text = retry_text(reason).translations
+        assert set(text) == {"en", "nl"} and all(text.values())
+
+
+def test_retry_prompt_without_a_reason_falls_back_to_generic_copy():
+    from port.platforms.infocus import InFocusFlow
+
+    text = InFocusFlow("s").generate_retry_prompt().text.translations["en"]
+    assert text.startswith("Unfortunately, we cannot process your InFocus files")
+
+
+def test_file_prompt_names_both_files():
+    from port.platforms.infocus import InFocusFlow
+
+    flow = InFocusFlow("s")
+    d = flow.generate_file_prompt().toDict()
+    assert d["description"]["translations"]["en"] == (
+        'Please select both the "sync.db" file as well as the "App.InFocus.zip" zip file.'
+    )
+    assert d["example"]["translations"] == {
+        "en": "Example: sync.db, App.InFocus.zip",
+        "nl": "Voorbeeld: sync.db, App.InFocus.zip",
+    }
+    assert "Takeout" not in str(d)
+    assert flow.UI_TEXT["submit_file_header"].translations["en"] == "Select your InFocus files"
 
 
 def test_db_without_device_peer_table_is_invalid():
@@ -398,3 +496,25 @@ def test_start_flow_with_garbage_db_prompts_retry():
     cmd = _next_ui(gen, files)
     assert isinstance(cmd, CommandUIRender)
     assert cmd.page.header.title.translations["en"] == "Try again"
+    assert "is not the \"sync.db\" file we need" in cmd.page.body.text.translations["en"]
+
+
+def test_start_flow_with_non_zip_part_explains_the_bad_zip():
+    from port.api.commands import CommandUIRender
+    from port.platforms.infocus import InFocusFlow
+
+    gen = InFocusFlow("s").start_flow()
+    _next_ui(gen)
+    files = _payload("PayloadFiles", value=[_db(), part("sync.db-wal", b"not a zip" * 20)])
+    cmd = _next_ui(gen, files)
+    assert isinstance(cmd, CommandUIRender)
+    assert "could not be opened as a zip file" in cmd.page.body.text.translations["en"]
+
+
+def test_unexpected_open_close_value_is_kept_as_text():
+    from port.platforms.infocus import _device_table, FIELDS
+
+    events = pd.DataFrame([dict.fromkeys(FIELDS, ""), dict.fromkeys(FIELDS, "")])
+    events["device_platform"] = "3"
+    events["open_close"] = [1, 7]
+    assert list(_device_table(events, "Mac", ["open_close"])["open_close"]) == ["Opened", "7"]
