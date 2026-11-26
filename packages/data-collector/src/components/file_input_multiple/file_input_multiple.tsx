@@ -66,6 +66,18 @@ export const FileInputMultiple = (props: Props): React.JSX.Element => {
         <div className='mt-8' />
         <div className='p-6 border-grey4 border-2 rounded'>
           <input ref={input} id='input' type='file' className='hidden' accept={extensions} onChange={handleSelect} multiple/>
+          {files.length > 0 && (
+            <div className='mb-4'>
+              {files.map((file, index) => (
+                <div key={`${file.name} ${file.size} ${file.lastModified}`} className='flex items-center justify-between gap-4 py-2 border-b-2 border-grey4'>
+                  <span className='truncate text-bodysmall font-body text-grey1'>{file.name}</span>
+                  <button onClick={() => removeFile(index)} className='shrink-0' aria-label={`Remove ${file.name}`}>
+                    <img src={CloseSvg} className='w-6 h-6' />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <div className='flex flex-col sm:flex-row gap-2 sm:gap-4 items-center'>
             {files.length === 0 && (
               <BodyLarge text={placeholder} margin='' color='text-grey2' />
@@ -84,24 +96,6 @@ export const FileInputMultiple = (props: Props): React.JSX.Element => {
             <BodySmall text={duplicatesNotice.replace('{names}', duplicates.join(', '))} margin='' />
           </>
         )}
-        <div>
-        {files.map((file, index) => (
-            <div key={`${file.name} ${file.size} ${file.lastModified}`} className="w-64 md:w-full px-4">
-                <div className="flex items-center justify-between">
-                    <span className="truncate">{file.name}</span>
-                    <button
-                        onClick={() => removeFile(index)}
-                        className="shrink-0"
-                    >
-                    <img src={CloseSvg} className={"w-8 h-8"} />
-                    </button>
-                </div>
-                <div className="w-full mt-2">
-                    <hr className="border-grey4" />
-                </div>
-            </div>
-        ))}
-        </div>
         <div className='mt-4' />
         <div className={`${files[0] === undefined ? 'opacity-30' : 'opacity-100'}`}>
           <BodySmall text={note} margin='' />
